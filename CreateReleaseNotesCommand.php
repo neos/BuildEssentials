@@ -11,9 +11,10 @@ class CreateReleaseNotesCommand extends GitLogCommand
         $logEntry = [(string)$pr['title']];
         $this->addHeadlineMarkup($logEntry, '-');
         $logEntry[] = '';
-        $logEntry[] = $this->cleanupPrMessage($pr['body']);
+        $isUnlinked = !empty($pr['unlinked']);
+        $logEntry[] = $this->cleanupPrMessage((string)$pr['body'], !$isUnlinked);
         $logEntry[] = '';
-        if (preg_match('/(?:Fixes|Solves|Resolves):? #([0-9]+)/', $pr['body'], $matches) > 0) {
+        if (!$isUnlinked && preg_match('/(?:Fixes|Solves|Resolves):? #([0-9]+)/', (string)$pr['body'], $matches) > 0) {
             $issue = $matches[1];
             $logEntry[] = "Related issue: `#$issue <https://github.com/neos/{$this->project}-development-collection/issues/$issue>`_";
             $logEntry[] = '';
@@ -27,9 +28,9 @@ class CreateReleaseNotesCommand extends GitLogCommand
     /**
      * Do some more cleanup for release notes
      */
-    protected function cleanupPrMessage(string $message): string
+    protected function cleanupPrMessage(string $message, bool $linkReferences = true): string
     {
-        $message = parent::cleanupPrMessage($message);
+        $message = parent::cleanupPrMessage($message, $linkReferences);
         $message = preg_replace('/\*\*(?:What I did|How I did it|How to verify it)\*\*[\n\s]+/', '', $message);
         $message = preg_replace('%\* .*?: `#\d+ <https://github.com/neos/[a-z]+-development-collection/issues/\d+>`_%', '', $message);
 
