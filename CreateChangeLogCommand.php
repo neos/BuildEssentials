@@ -14,7 +14,8 @@ class CreateChangeLogCommand extends GitLogCommand
     protected function extractAffectedPackages(array &$lines, string $mergeCommit): void
     {
         $packages = [];
-        $changedFiles = explode("\n", shell_exec("git show $mergeCommit^ $mergeCommit^2 --name-only --oneline | tail -n +2"));
+        $gitOutput = shell_exec('git show ' . escapeshellarg("$mergeCommit^") . ' ' . escapeshellarg("$mergeCommit^2") . ' --name-only --oneline 2>/dev/null | tail -n +2');
+        $changedFiles = array_filter(explode("\n", (string)$gitOutput));
         foreach ($changedFiles as $changedFile) {
             $package = explode('/', $changedFile, 2)[0];
             if (is_dir($package)) {
@@ -32,11 +33,15 @@ class CreateChangeLogCommand extends GitLogCommand
      */
     protected function buildLogEntry(array $pr): string
     {
-        $changeLogEntry = ["`{$pr['title']} <{$pr['html_url']}>`_"];
+        $isUnlinked = !empty($pr['unlinked']);
+        $changeLogEntry = [$isUnlinked ? (string)$pr['title'] : "`{$pr['title']} <{$pr['html_url']}>`_"];
         $this->addHeadlineMarkup($changeLogEntry, '-');
         $changeLogEntry[] = '';
-        $changeLogEntry[] = $this->cleanupPrMessage((string)$pr['body']);
-        $this->extractAffectedPackages($changeLogEntry, $pr['merge_commit_sha']);
+        $changeLogEntry[] = $this->cleanupPrMessage((string)$pr['body'], !$isUnlinked);
+        $mergeCommit = $pr['local_merge_commit'] ?? $pr['merge_commit_sha'] ?? null;
+        if (is_string($mergeCommit) && $mergeCommit !== '') {
+            $this->extractAffectedPackages($changeLogEntry, $mergeCommit);
+        }
         $changeLogEntry[] = '';
         $message = implode("\n", $changeLogEntry);
         $this->output->writeln($message);
