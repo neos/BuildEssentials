@@ -75,7 +75,7 @@ abstract class GitLogCommand extends Command
     /**
      * Do some cleanup on the PR message - strip some technical comments, convert links, cleanup newlines and fix escape sequences
      */
-    protected function cleanupPrMessage(string $message): string
+    protected function cleanupPrMessage(string $message, bool $linkReferences = true): string
     {
         # Drop some footer lines from commit messages
         $message = preg_replace('/^Change-Id: (I[a-f0-9]+)$/', '', $message);
@@ -87,10 +87,12 @@ abstract class GitLogCommand extends Command
         $message = preg_replace('/\*\*Checklist\*\*.*?(- \[.\].*?[\r\n]+)+/s', '', $message);
         $message = preg_replace('/\*\*(?:What I did|How I did it|How to verify it|Review instructions)\*\*[\n\s]+(?=(\*\*|$))/', '', $message);
 
-        # Link issues to GitHub
-        $message = preg_replace('/(Fixes|Solves|Resolves|Related(?:\sto)?|Relates|See):? #([0-9]+)/', "* $1: `#$2 <https://github.com/neos/{$this->project}-development-collection/issues/$2>`_", $message);
-        $message = preg_replace('/([a-zA-Z0-9]+\/[-.a-zA-Z0-9]+)#([0-9]+)/', '`#$2 <https://github.com/$1/issues/$2>`_', $message);
-        $message = preg_replace('/#([0-9]+)\s(?!<http)/', "`#$1 <https://github.com/neos/{$this->project}-development-collection/issues/$1>`_", $message);
+        if ($linkReferences) {
+            # Link issues to GitHub
+            $message = preg_replace('/(Fixes|Solves|Resolves|Related(?:\sto)?|Relates|See):? #([0-9]+)/', "* $1: `#$2 <https://github.com/neos/{$this->project}-development-collection/issues/$2>`_", $message);
+            $message = preg_replace('/([a-zA-Z0-9]+\/[-.a-zA-Z0-9]+)#([0-9]+)/', '`#$2 <https://github.com/$1/issues/$2>`_', $message);
+            $message = preg_replace('/#([0-9]+)\s(?!<http)/', "`#$1 <https://github.com/neos/{$this->project}-development-collection/issues/$1>`_", $message);
+        }
 
         # Link to commits
         $message = preg_replace('/([0-9a-f]{40})/', "`$1 <https://github.com/neos/{$this->project}-development-collection/commit/$1>`_", $message);
@@ -169,6 +171,9 @@ abstract class GitLogCommand extends Command
         }
     }
 
+    /**
+     * @return array|null the PR data, an empty array if the PR does not exist in the public repository, or null on any other error
+     */
     protected function fetchPr(string $pullRequest, ?string $githubToken): ?array
     {
         if (!$this->httpClient) {
@@ -184,6 +189,12 @@ abstract class GitLogCommand extends Command
 
         try {
             $response = $this->httpClient->get($url);
+        } catch (\GuzzleHttp\Exception\ClientException $e) {
+            if ($e->getResponse()->getStatusCode() === 404) {
+                return [];
+            }
+            $this->output->writeln("Error fetching PR $pullRequest: " . $e->getMessage());
+            return null;
         } catch (\GuzzleHttp\Exception\GuzzleException $e) {
             $this->output->writeln("Error fetching PR $pullRequest: " . $e->getMessage());
             return null;
@@ -193,6 +204,37 @@ abstract class GitLogCommand extends Command
             return null;
         }
         return json_decode($response->getBody()->getContents(), true);
+    }
+
+    /**
+     * Build a PR-like array purely from local git data, without any link. Used for merges whose
+     * PR number does not belong to the public repository (e.g. PRs of the private security repository).
+     */
+    protected function buildUnlinkedPr(string $mergeCommit): array
+    {
+        // GitHub puts the PR title into the merge commit body
+        $title = trim(strtok((string)shell_exec("git show -s --format=%b $mergeCommit"), "\n") ?: '');
+
+        // The oldest commit of the PR carries the actual description
+        $prCommits = array_filter(explode("\n", (string)shell_exec(
+            "git rev-list --reverse --no-merges $mergeCommit^1..$mergeCommit^2"
+        )));
+        $firstCommit = reset($prCommits);
+        $body = '';
+        if ($firstCommit) {
+            $body = trim((string)shell_exec("git show -s --format=%b $firstCommit"));
+            if ($title === '') {
+                $title = trim((string)shell_exec("git show -s --format=%s $firstCommit"));
+            }
+        }
+
+        return [
+            'title' => $title,
+            'body' => $body,
+            'html_url' => null,
+            'unlinked' => true,
+            'local_merge_commit' => $mergeCommit,
+        ];
     }
 
     abstract protected function getCommitMessage(string $version): string;
@@ -230,18 +272,29 @@ abstract class GitLogCommand extends Command
 
         $this->writeLogLines($this->getHeaderLines($prevVersion, $version));
 
-        $gitLog = explode("\n", shell_exec("git log $prevVersion..$(git tag -l $version) --grep=\"^Merge pull request\" --oneline | cut -d ' ' -f1"));
+        $gitLog = explode("\n", (string)shell_exec("git log $prevVersion..$(git tag -l $version) --grep=\"^Merge pull request\" --format=%H"));
         foreach ($gitLog as $mergeCommit) {
             if (!$mergeCommit) {
                 continue;
             }
-            $pullRequest = trim(shell_exec("git show $mergeCommit --no-patch --oneline | cut -d ' ' -f5 | cut -c2-"));
+
+            $pullRequest = trim((string)shell_exec("git show $mergeCommit --no-patch --oneline | cut -d ' ' -f5 | cut -c2-"));
 
             if (!is_numeric($pullRequest)) {
                 $this->output->writeln("Ignoring Merge $mergeCommit as it referenced an invalid PR #$pullRequest");
                 continue;
             }
             $pr = $this->fetchPr($pullRequest, $githubToken);
+            if ($pr === null) {
+                continue;
+            }
+            if (($pr['merge_commit_sha'] ?? null) !== $mergeCommit) {
+                // The public PR with this number was not merged as this commit, so the number belongs to
+                // another repository (e.g. the private security repository): do not use or link that PR.
+                $this->output->writeln("PR #$pullRequest does not belong to merge $mergeCommit, using local commit info without link");
+                $pr = $this->buildUnlinkedPr($mergeCommit);
+            }
+            $pr['local_merge_commit'] = $mergeCommit;
             $this->orderLogEntry($pr, $filter);
         }
         $this->writeLogLines($this->getOrderedMessages());
